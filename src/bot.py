@@ -1581,6 +1581,12 @@ async def on_ready() -> None:
                 "You cannot vote with a severity of 0.", ephemeral=True
             )
             return
+        if target.id == interaction.user.id:
+            # noinspection PyUnresolvedReferences
+            await interaction.response.send_message(
+                "You cannot vote for yourself.", ephemeral=True
+            )
+            return
 
         # Check if bot has permission to send messages for non-hidden votes
         if (
