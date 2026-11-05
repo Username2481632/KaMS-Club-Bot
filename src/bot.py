@@ -819,9 +819,29 @@ async def on_message(message: discord.Message, override: bool = False) -> None:
 # -----------------------------------------------------------------------------
 
 
+async def is_justice(interaction: discord.Interaction) -> bool:
+    """
+    Whether the member using the Justice Toolbox is a Justice, telling them if not. Each use is
+    checked, since a toolbox opened by a Justice stays open after they lose the role.
+    :param interaction:
+    :return:
+    """
+    justice_role: discord.Role = await get_justice_role(interaction.guild)
+    if justice_role in interaction.user.roles:
+        return True
+    # noinspection PyUnresolvedReferences
+    await interaction.response.send_message(
+        "You must be a Justice to access the Justice Toolbox.", ephemeral=True
+    )
+    return False
+
+
 class JusticeToolboxView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await is_justice(interaction)
 
     @discord.ui.button(label="Set Slowmode", style=discord.ButtonStyle.primary)
     async def set_slowmode(
@@ -862,6 +882,9 @@ class SetSlowmodeModal(discord.ui.Modal):
         )
         self.add_item(self.length)
         self.add_item(self.reset_time)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await is_justice(interaction)
 
     async def on_submit(self, interaction: discord.Interaction):
         # Validate input for length
@@ -952,6 +975,9 @@ class RequestBanModal(discord.ui.Modal):
         # Add the text inputs to the modal
         self.add_item(self.target)
         self.add_item(self.reason)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await is_justice(interaction)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
@@ -1066,13 +1092,10 @@ class BanUnbanSelect(discord.ui.Select):
                     delete_after=15,
                 )
             else:
-                select = BanRequestCancelSelect(requests=user_requests)
-                view: discord.ui.View = discord.ui.View()
-                view.add_item(select)
                 # noinspection PyUnresolvedReferences
                 await interaction.response.send_message(
                     "Select a ban request to cancel.",
-                    view=view,
+                    view=BanRequestCancelView(user_requests),
                     ephemeral=True,
                     delete_after=60,
                 )
@@ -1117,6 +1140,18 @@ class BanUnbanView(discord.ui.View):
     def __init__(self):
         super().__init__()
         self.add_item(BanUnbanSelect())
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await is_justice(interaction)
+
+
+class BanRequestCancelView(discord.ui.View):
+    def __init__(self, requests: list[tuple[int, str, bool]]):
+        super().__init__()
+        self.add_item(BanRequestCancelSelect(requests=requests))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await is_justice(interaction)
 
 
 def read_ban_requests() -> BanRequestsType:
@@ -1514,12 +1549,7 @@ async def on_ready() -> None:
         Access the Justice Toolbox.
         :param interaction:
         """
-        justice_role: discord.Role = await get_justice_role(interaction.guild)
-        if justice_role not in interaction.user.roles:
-            # noinspection PyUnresolvedReferences
-            await interaction.response.send_message(
-                "You must be a Justice to access the Justice Toolbox.", ephemeral=True
-            )
+        if not await is_justice(interaction):
             return
         # noinspection PyUnresolvedReferences
         await interaction.response.send_message(
