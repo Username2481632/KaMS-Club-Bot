@@ -309,7 +309,12 @@ intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
 intents.guilds = True
-bot = commands.Bot(command_prefix="", intents=intents)
+# A message pings only those it names in its allowed_mentions, since some carry what members wrote.
+bot = commands.Bot(
+    command_prefix="",
+    intents=intents,
+    allowed_mentions=discord.AllowedMentions.none(),
+)
 # Configure logging, excluding discord logs
 logger = logging.getLogger("casy")
 logger.setLevel(logging.INFO)
@@ -1752,7 +1757,12 @@ async def on_ready() -> None:
             if not hidden:
                 # Send a message publicly
                 public_message: str = f"{interaction.user.mention} has {'up' if fraction_severity > 0 else 'down'}voted {target.mention} with severity {formatted_severity}. Reason: {reason}"  # If changing this line, also update on_message.
-                await interaction.channel.send(public_message)
+                await interaction.channel.send(
+                    public_message,
+                    allowed_mentions=discord.AllowedMentions(
+                        users=[interaction.user, target]
+                    ),
+                )
             try:
                 # noinspection PyUnresolvedReferences
                 await interaction.response.send_message(
