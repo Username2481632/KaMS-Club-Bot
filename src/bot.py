@@ -1684,9 +1684,10 @@ async def on_ready() -> None:
                     data[interaction.guild.id][target.id].shallow_score
                     + data[interaction.guild.id][target.id].deep_score,
                 )
-                if data[interaction.guild.id][target.id].shallow_score < (
-                    TIMEOUT_THRESHOLD + 1.0
-                ):
+                # An upvote can always shorten a timeout, however high it takes the score.
+                if fraction_severity > 0 or data[interaction.guild.id][
+                    target.id
+                ].shallow_score < (TIMEOUT_THRESHOLD + 1.0):
                     # Timeout procedure
                     timeout_minutes = calculate_timeout(
                         data[interaction.guild.id][target.id].shallow_score
@@ -1697,6 +1698,17 @@ async def on_ready() -> None:
                     )
                     old_duration: datetime.timedelta = datetime.timedelta()
                     if (
+                        data[interaction.guild.id][target_member.id].suspended_timeout
+                        is not None
+                    ):
+                        # A member missing roles has their timeout on hold, and the vote acts
+                        # on that one.
+                        old_duration = datetime.timedelta(
+                            seconds=data[interaction.guild.id][
+                                target_member.id
+                            ].suspended_timeout
+                        )
+                    elif (
                         target_member.timed_out_until is not None
                         and (target_member.timed_out_until - discord.utils.utcnow())
                         > old_duration
@@ -1707,9 +1719,13 @@ async def on_ready() -> None:
                     new_duration: datetime.timedelta = datetime.timedelta(
                         minutes=timeout_minutes
                     )
+                    # A downvote only lengthens a timeout, and an upvote only shortens one.
                     if (
-                        fraction_severity < 0 or new_duration < old_duration
-                    ) and new_duration != old_duration:
+                        fraction_severity < 0
+                        and new_duration > old_duration
+                        or fraction_severity > 0
+                        and new_duration < old_duration
+                    ):
                         if (
                             data[interaction.guild.id][
                                 target_member.id
