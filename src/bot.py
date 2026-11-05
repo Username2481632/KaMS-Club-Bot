@@ -1028,17 +1028,23 @@ class RequestBanModal(discord.ui.Modal):
                     )
                     return
         else:
-            # If 2/3 of current justices have requested an unban, unban the user
+            # If 2/3 of current justices have requested an unban, unban the user. Without
+            # justices, there is no one to request it.
             justice_ids: list[int] = await get_justice_ids(interaction.guild)
             try:
-                if sum(
-                    1
-                    for justice_id in justice_ids
-                    if justice_id in target_requests
-                    and not target_requests[justice_id]["request"]
-                ) >= 2 * len(justice_ids) / 3 and any(
-                    ban.user.id == target_object.id
-                    for ban in [ban async for ban in interaction.guild.bans()]
+                if (
+                    justice_ids
+                    and sum(
+                        1
+                        for justice_id in justice_ids
+                        if justice_id in target_requests
+                        and not target_requests[justice_id]["request"]
+                    )
+                    >= 2 * len(justice_ids) / 3
+                    and any(
+                        ban.user.id == target_object.id
+                        for ban in [ban async for ban in interaction.guild.bans()]
+                    )
                 ):
                     # Unban the user
                     await interaction.guild.unban(
@@ -1874,7 +1880,8 @@ async def get_justice_ids(guild: discord.Guild) -> list[int]:
             justice_channel_category.text_channels, name=JUSTICE_CHANNEL_NAME
         )
         if justice_channel is not None:
-            async for message in justice_channel.history(limit=1):
+            # The list is the bot's latest message there, whatever else has been posted since.
+            async for message in justice_channel.history(limit=None):
                 if message.author == bot.user:
                     # Read the mentions from the text: message.mentions holds only the users
                     # the message pinged, and the list pings only new justices.
