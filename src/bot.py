@@ -2254,8 +2254,7 @@ async def _day_change_for_guild(guild: discord.Guild) -> None:
     :return:
     """
     async with data_lock:
-        # Reloaded per guild: other handlers write between guilds, and a failure
-        # discards only this copy.
+        # Reloaded per guild, since other handlers write between guilds.
         data: FullDataType = await load_data()
 
         # Create a snapshot of the member list to prevent race conditions
@@ -2306,6 +2305,9 @@ async def _day_change_for_guild(guild: discord.Guild) -> None:
                 <= JUSTICE_DEEP_SCORE_REQUIREMENT
             ):
                 justices = []
+        # Saved before acting on Discord, and each action's record as it is taken, so that
+        # neither a failure nor a power cut partway leaves Discord changed and the data not.
+        await save_data(data)
 
         log_deletions: list[int] = []
         for member_id in data[guild.id]:
@@ -2343,6 +2345,7 @@ async def _day_change_for_guild(guild: discord.Guild) -> None:
                             data[guild.id][
                                 member_id
                             ].suspended_timeout = original_timeout_seconds
+                            await save_data(data)
                     elif await _smart_timeout(
                         member,
                         MISSING_ROLE_TIMEOUT_DURATION,
@@ -2350,8 +2353,6 @@ async def _day_change_for_guild(guild: discord.Guild) -> None:
                         None,
                     ):
                         log_deletions.append(member_id)
-
-        await save_data(data)
 
     # Nothing below touches the data, so it runs unlocked.
 
