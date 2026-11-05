@@ -64,6 +64,9 @@ os.chdir(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_FILE: str = "../config.json"
 CONFIG_DRAFT_FILE: str = "../config.draft.json"
 DATA_FILE: str = "../data.json"
+DATA_BACKUP_DIRECTORY: str = "../data_backup"
+# A snapshot of the data is named for the time the day change took it.
+SNAPSHOT_NAME_FORMAT: str = "%Y-%m-%d_%H-%M-%S.json"
 BAN_REQUESTS_FILE: str = "../ban_requests.json"
 JUSTICE_COUNT: int = 5
 JUSTICE_CHANNEL_NAME: str = "justices"
@@ -2000,6 +2003,25 @@ async def on_ready() -> None:
     is_initialized = True
     logger.info("Initialization complete.", guild_id=None)
 
+    # In case the bot was down at midnight.
+    await day_change()
+
+
+def last_day_change() -> datetime.datetime | None:
+    """
+    When the latest day change ran, read from the names of the snapshots of the data it takes.
+    :return: None if it never has.
+    """
+    times: list[datetime.datetime] = []
+    if os.path.exists(DATA_BACKUP_DIRECTORY):
+        for name in os.listdir(DATA_BACKUP_DIRECTORY):
+            try:
+                times.append(datetime.datetime.strptime(name, SNAPSHOT_NAME_FORMAT))
+            except ValueError:
+                # Not a snapshot
+                continue
+    return max(times, default=None)
+
 
 async def get_justice_ids(guild: discord.Guild) -> list[int]:
     """
@@ -2513,16 +2535,20 @@ async def day_change() -> None:
     if shutdown_event.is_set():
         logger.info("Shutdown requested. Skipping day change.", guild_id=None)
         return
-    logger.info("Day change has started.")
     async with data_lock:
-        backup_file_path: str = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "../data_backup")
-        )
-        if not os.path.exists(backup_file_path):
-            os.makedirs(backup_file_path)
+        # It runs once a day: at midnight, or at startup after a midnight the bot was down for.
+        latest_day_change: datetime.datetime | None = last_day_change()
+        if (
+            latest_day_change is not None
+            and latest_day_change.date() >= datetime.date.today()
+        ):
+            return
+        logger.info("Day change has started.")
+        if not os.path.exists(DATA_BACKUP_DIRECTORY):
+            os.makedirs(DATA_BACKUP_DIRECTORY)
         backup_file: str = (
-            backup_file_path
-            + f"/{datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.json"
+            DATA_BACKUP_DIRECTORY
+            + f"/{datetime.datetime.now().strftime(SNAPSHOT_NAME_FORMAT)}"
         )
         # Only data checked to be the bot's own is kept.
         write_files({backup_file: read_store(DATA_FILE)})
