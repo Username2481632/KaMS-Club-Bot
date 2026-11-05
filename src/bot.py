@@ -1622,13 +1622,11 @@ async def on_ready() -> None:
                     guild_id=interaction.guild.id,
                 )
                 return
+            previous_opinion: fractions.Fraction = data[interaction.guild.id][
+                interaction.user.id
+            ].opinions.get(target.id, fractions.Fraction(0))
             data[interaction.guild.id][interaction.user.id].opinions[target.id] = (
-                (
-                    data[interaction.guild.id][interaction.user.id].opinions[target.id]
-                    + fraction_severity
-                )
-                if target.id in data[interaction.guild.id][interaction.user.id].opinions
-                else fraction_severity
+                previous_opinion + fraction_severity
             )
 
             # And adjust the rest of the user's opinions to make sure their absolute sum is less than or equal to 1
@@ -1644,7 +1642,6 @@ async def on_ready() -> None:
                     ),
                 ),
             )
-            fraction_severity *= adjust_factor
             for key in data[interaction.guild.id][interaction.user.id].opinions:
                 data[interaction.guild.id][interaction.user.id].opinions[key] *= (
                     adjust_factor
@@ -1660,6 +1657,19 @@ async def on_ready() -> None:
                 )
                 <= 1
             )
+            # A vote counts for as much as it changes the voter's opinion of the target, so that
+            # voting again cannot take an opinion's effect past its maximum severity.
+            fraction_severity = (
+                data[interaction.guild.id][interaction.user.id].opinions[target.id]
+                - previous_opinion
+            )
+            if fraction_severity == 0:
+                # noinspection PyUnresolvedReferences
+                await interaction.response.send_message(
+                    f"Your opinion on {target.display_name} is already {format_severity(previous_opinion)}, the maximum severity.",
+                    ephemeral=True,
+                )
+                return
 
             data[interaction.guild.id][target.id].shallow_score = data[
                 interaction.guild.id
