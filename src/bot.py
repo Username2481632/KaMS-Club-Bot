@@ -788,9 +788,14 @@ async def on_message(message: discord.Message, override: bool = False) -> None:
         return
     # update the user's [latest_message_time] and [conversation_start_time] in the data file
     author: discord.Member | discord.User = message.author
-    if message.author == bot.user and message.raw_mentions:
-        # A vote announcement opens with the voter's mention. raw_mentions follows the text,
-        # where the order of mentions is Discord's and not promised.
+    if (
+        message.author == bot.user
+        and message.raw_mentions
+        and message.content.startswith(f"<@{message.raw_mentions[0]}>")
+    ):
+        # A vote announcement opens with the voter's mention, which the justices list, say,
+        # does not. raw_mentions follows the text, where the order of mentions is Discord's
+        # and not promised.
         author = next(
             (memb for memb in message.mentions if memb.id == message.raw_mentions[0]),
             message.author,
