@@ -9,7 +9,8 @@ import json
 import logging
 import asyncio
 import aiohttp
-import re
+import ipaddress
+import socket
 from pathlib import Path
 from typing import Optional
 
@@ -67,7 +68,7 @@ logger = logging.getLogger('ip_updater')
 
 
 async def get_public_ip() -> Optional[str]:
-    """Get the current public IP address."""
+    """Get the current public IPv4 address, the one deploys connect to: GitHub's hosted runners have no IPv6."""
     ip_services = [
         'https://api.ipify.org',
         'https://api4.ipify.org',  # IPv4 only
@@ -76,7 +77,8 @@ async def get_public_ip() -> Optional[str]:
         'https://checkip.amazonaws.com'
     ]
     
-    async with aiohttp.ClientSession() as session:
+    # Asked over IPv4, every service answers with the IPv4 address.
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(family=socket.AF_INET)) as session:
         for service in ip_services:
             try:
                 async with session.get(service, timeout=10) as response:
@@ -84,17 +86,15 @@ async def get_public_ip() -> Optional[str]:
                         content = await response.text()
                         ip = content.strip()
                         
-                        # Validate that we got an IP address, not HTML
-                        if ip and not ip.startswith('<!DOCTYPE') and not ip.startswith('<html'):
-                            # Simple IP validation (basic check for IPv4/IPv6 format)
-                            ipv4_pattern = r'^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$'
-                            ipv6_pattern = r'^(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$'
-                            
-                            if re.match(ipv4_pattern, ip) or re.match(ipv6_pattern, ip) or ':' in ip:
-                                logger.info(f"Got IP {ip} from {service}")
-                                return ip
-                        
-                        logger.warning(f"Got invalid response from {service}: {ip[:100]}...")
+                        # A reply that is not a public IPv4 address, such as an error message, is not the Pi's address
+                        try:
+                            if not ipaddress.IPv4Address(ip).is_global:
+                                raise ValueError(f"{ip} is not a public address")
+                        except ValueError:
+                            logger.warning(f"Got invalid response from {service}: {ip[:100]}...")
+                        else:
+                            logger.info(f"Got IP {ip} from {service}")
+                            return ip
                         
             except Exception as e:
                 logger.warning(f"Failed to get IP from {service}: {e}")
