@@ -789,12 +789,9 @@ async def on_message(message: discord.Message, override: bool = False) -> None:
         if author_id not in data[message.guild.id]:
             await _on_member_join_impl(author, data, message.guild)
 
-        # Get the timestamp of the message (use edited_at if available, else use created_at)
-        message_timestamp: float = (
-            message.edited_at.timestamp()
-            if message.edited_at
-            else message.created_at.timestamp()
-        )
+        # The time it was sent: the catch-up reads messages in that order and resumes after the
+        # latest, and the live event fires only for new messages, never for an edit.
+        message_timestamp: float = message.created_at.timestamp()
 
         # Check if the difference in time is greater than 300 seconds (5 minutes)
         if (
