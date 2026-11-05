@@ -139,6 +139,9 @@ start_time: float = time.time()
 # Started with --init, the bot writes or completes the files it keeps instead of running.
 SETTING_UP: bool = "--init" in sys.argv
 setup_complete: bool = False
+# discord.py fires on_ready at every new gateway session; the bot starts at the first.
+started: bool = False
+startup_failed: bool = False
 
 # Load environment variables from .env file
 load_dotenv()
@@ -357,7 +360,6 @@ class GuildLoggerAdapter(logging.LoggerAdapter):
 
 logger = GuildLoggerAdapter(logger, {})
 
-guild_objects: list[discord.Guild] = []
 is_initialized = False
 # Extract x and y coordinates from the dictionary
 x_coords: numpy.ndarray = numpy.array(list(TIMEOUT_DURATION_OUTLINE.keys()))
@@ -1564,19 +1566,41 @@ async def set_up() -> bool:
 @bot.event
 async def on_ready() -> None:
     """
-    Event that runs when the bot is ready, syncing the commands and starting the day_change loop,
-    or setting the bot up when started with --init.
+    Event that runs when the bot is ready, starting it, or setting it up when started with
+    --init. A startup that fails stops the bot as failed, for systemd to start it again.
     """
-    global is_initialized, guild_objects, GUILDS, setup_complete
-    if is_initialized:
+    global started, startup_failed, setup_complete
+    if started:
         return
+    started = True
     if SETTING_UP:
         try:
             setup_complete = await set_up()
         finally:
             await shutdown()
         return
+    try:
+        await _on_ready_impl()
+    except DataIntegrityError:
+        # refuse_data has stopped the bot already.
+        raise
+    except Exception:
+        if shutdown_event.is_set():
+            # The stop closes the connection under what startup still had in flight.
+            logger.info("Shutdown requested. Startup stopped.", guild_id=None)
+            return
+        logger.exception("Startup failed.", guild_id=None)
+        startup_failed = True
+        shutdown_event.set()
+        await shutdown()
 
+
+async def _on_ready_impl() -> None:
+    """
+    Start the bot: check the files it keeps, sync the commands, start the day_change loop and
+    catch up on what happened while it was down.
+    """
+    global is_initialized, GUILDS
     # Every file the bot keeps is made once, by --init. One that is missing was removed, and
     # the bot does not start over in its place. Read before any handler acts, so that the bot
     # never runs without them.
@@ -1674,8 +1698,7 @@ async def on_ready() -> None:
     GUILDS.clear()
     GUILDS.update(guilds)
 
-    # Initialize guild objects
-    guild_objects = [bot.get_guild(g_id) for g_id in GUILDS.keys()]
+    guild_objects: list[discord.Guild] = [bot.get_guild(g_id) for g_id in GUILDS]
 
     logger.info("Verifying bot nicknames...", guild_id=None)
     for gld in guild_objects:
@@ -2554,13 +2577,21 @@ async def day_change() -> None:
         write_files({backup_file: read_store(DATA_FILE)})
 
     failed_guilds: list[int] = []
-    for guild in guild_objects:
-        assert guild is not None
+    for g_id in GUILDS:
         if shutdown_event.is_set():
             logger.info("Shutdown requested. Halting day change.", guild_id=None)
             return
 
+        # Looked up at each run: a new gateway session replaces every guild discord.py keeps.
+        guild: discord.Guild | None = bot.get_guild(g_id)
+        if guild is None:
+            failed_guilds.append(g_id)
+            logger.error("Guild not found - bot not in server.", guild_id=g_id)
+            continue
         try:
+            # Members load after the guild at a new session, and can time out at startup.
+            if not guild.chunked:
+                await guild.chunk()
             await _day_change_for_guild(guild)
         except Exception:
             failed_guilds.append(guild.id)
@@ -2568,8 +2599,8 @@ async def day_change() -> None:
 
     if failed_guilds:
         logger.error(
-            f"Day change complete for {len(guild_objects) - len(failed_guilds)} of "
-            f"{len(guild_objects)} guilds.",
+            f"Day change complete for {len(GUILDS) - len(failed_guilds)} of "
+            f"{len(GUILDS)} guilds.",
             guild_id=None,
         )
     else:
@@ -2673,5 +2704,5 @@ signal.signal(signal.SIGTERM, signal_handler)
 
 # Run the bot
 bot.run(TOKEN, log_handler=console_handler, log_formatter=formatter)
-if SETTING_UP and not setup_complete:
+if startup_failed or SETTING_UP and not setup_complete:
     sys.exit(1)
