@@ -123,6 +123,12 @@ CREDIBILITY_EARNING_EXCLUSION_CHANNELS: list[int] = [
     1217278514298884176,
 ]
 SEVERITY_DISPLAY_PRECISION: int = 4  # Number of decimal places to display for severity
+MAX_SLOWMODE_DELAY: int = 21600  # Discord's longest slowmode, in seconds
+AUDIT_LOG_RETENTION: datetime.timedelta = datetime.timedelta(
+    days=45
+)  # How long Discord keeps an audit log entry, where a slowmode's reset is recorded
+# Opens the audit log reason of a slowmode the bot is to reset
+SLOWMODE_RESET_NOTE: str = "Reset due at "
 
 # Record start time
 start_time: float = time.time()
@@ -365,6 +371,8 @@ shutdown_event = asyncio.Event()
 data_lock = asyncio.Lock()
 # The SHA-256 of each file the bot keeps, as it last read or wrote it
 fingerprints: dict[str, str] = {}
+# The slowmode resets resumed at startup, held until they are done
+slowmode_resets: set[asyncio.Task] = set()
 
 # Global guild configurations - will be initialized during bot startup
 GUILDS: GuildsType = {}
@@ -890,39 +898,50 @@ class SetSlowmodeModal(discord.ui.Modal):
         # Validate input for length
         try:
             length = int(self.length.value)
-            if length < 0:
-                raise ValueError("Slowmode must be a non-negative integer.")
+            if not 0 <= length <= MAX_SLOWMODE_DELAY:
+                raise ValueError("Slowmode is out of range.")
         except ValueError:
             # noinspection PyUnresolvedReferences
             await interaction.response.edit_message(
-                content=f"{ERROR_SYMBOL} Invalid slowmode length. Slowmode must be a non-negative integer."
+                content=f"{ERROR_SYMBOL} Invalid slowmode length. Slowmode must be a whole number of seconds from 0 to {MAX_SLOWMODE_DELAY}."
             )
             return
 
-        # Optional reset time validation
+        # Optional reset time validation. The reset is recorded in the audit log, so that it
+        # outlasts a restart, and must fall due while the audit log still holds it.
         reset_time: float | None = None
         if self.reset_time.value:
             try:
                 reset_time = float(self.reset_time.value)
-                if reset_time <= 0:
-                    raise ValueError("Reset time must be a positive number.")
+                if not 0 < reset_time < AUDIT_LOG_RETENTION.total_seconds() / 60.0:
+                    raise ValueError("Reset time is out of range.")
             except ValueError:
                 # noinspection PyUnresolvedReferences
                 await interaction.response.edit_message(
-                    content=f"{ERROR_SYMBOL} Invalid reset time. Please enter a positive number."
+                    content=f"{ERROR_SYMBOL} Invalid reset time. Please enter a positive number of minutes, less than {AUDIT_LOG_RETENTION.total_seconds() / 60.0:g}."
                 )
                 return
 
-        if length < 0:
+        if interaction.channel.slowmode_delay == length:
+            # Discord records no change, so there is nothing a reset could be kept with, and
+            # whoever set this slowmode decides when it ends.
             # noinspection PyUnresolvedReferences
             await interaction.response.edit_message(
-                content=f"{ERROR_SYMBOL} Slowmode must be a non-negative integer."
+                content=f"{ERROR_SYMBOL} Slowmode for {interaction.channel.mention} is already {length} second{'s' if length != 1 else ''}."
             )
             return
+
+        reset_due: datetime.datetime | None = (
+            (discord.utils.utcnow() + datetime.timedelta(minutes=reset_time)).replace(
+                microsecond=0
+            )
+            if reset_time is not None
+            else None
+        )
         try:
             await interaction.channel.edit(
                 slowmode_delay=length,
-                reason=f'Set by user {interaction.user.id} ("{interaction.user.display_name}") via Justice Toolbox',
+                reason=f'{f"{SLOWMODE_RESET_NOTE}{reset_due.isoformat()}; set" if reset_due is not None else "Set"} by user {interaction.user.id} ("{interaction.user.display_name}") via Justice Toolbox',
             )
         except discord.errors.Forbidden:
             # noinspection PyUnresolvedReferences
@@ -930,22 +949,136 @@ class SetSlowmodeModal(discord.ui.Modal):
                 content=f"{ERROR_SYMBOL} I do not have permission to set slowmode in this channel."
             )
             return
+        except discord.errors.HTTPException as e:
+            # noinspection PyUnresolvedReferences
+            await interaction.response.edit_message(
+                content=f"{ERROR_SYMBOL} Discord refused the slowmode: {e.text}"
+            )
+            return
         # noinspection PyUnresolvedReferences
         await interaction.response.edit_message(
             content=f"{SUCCESS_SYMBOL} Slowmode for {interaction.channel.mention} has been set to {length} second{'s' if length != 1 else ''} {f'with a reset time of {reset_time} minutes' if reset_time is not None else ''}."
         )
-        if reset_time is not None:
-            await asyncio.sleep(reset_time * 60.0)
-            try:
-                await interaction.channel.edit(
-                    slowmode_delay=0,
-                    reason=f"Reset from command by user {interaction.user.id} via Justice Toolbox",
+        if reset_due is not None:
+            await reset_slowmode(interaction.channel, reset_due)
+
+
+def slowmode_reset_due(entry: discord.AuditLogEntry) -> datetime.datetime | None:
+    """
+    When the slowmode change an audit log entry records is due to be reset, if the bot made it
+    to be reset.
+    :param entry:
+    :return:
+    """
+    if entry.user is None or entry.user.id != bot.user.id:
+        return None
+    reason: str = entry.reason or ""
+    if not reason.startswith(SLOWMODE_RESET_NOTE):
+        return None
+    return datetime.datetime.fromisoformat(
+        reason.removeprefix(SLOWMODE_RESET_NOTE).partition(";")[0]
+    )
+
+
+def slowmode_update_action(
+    channel: discord.abc.GuildChannel | discord.Thread,
+) -> discord.AuditLogAction:
+    """
+    The audit log action under which Discord records a change to a channel's slowmode.
+    :param channel:
+    :return:
+    """
+    if isinstance(channel, discord.Thread):
+        return discord.AuditLogAction.thread_update
+    return discord.AuditLogAction.channel_update
+
+
+async def reset_slowmode(
+    channel: discord.abc.GuildChannel | discord.Thread, due: datetime.datetime
+) -> None:
+    """
+    Reset a slowmode set from the Justice Toolbox once it is due, unless it has been changed since.
+    :param channel:
+    :param due:
+    """
+    await discord.utils.sleep_until(due)
+    try:
+        latest_change: discord.AuditLogEntry | None = None
+        async for entry in channel.guild.audit_logs(
+            limit=None, action=slowmode_update_action(channel)
+        ):
+            if (
+                entry.target.id == channel.id
+                and getattr(entry.after, "slowmode_delay", None) is not None
+            ):
+                latest_change = entry
+                break
+    except discord.errors.Forbidden:
+        logger.warning(
+            "Unable to preserve slowmodes set since one to be reset — missing audit log permissions",
+            guild_id=channel.guild.id,
+        )
+    except discord.errors.HTTPException as e:
+        logger.warning(
+            f"Unable to tell whether the slowmode in #{channel.name} was changed before its reset: {e}",
+            guild_id=channel.guild.id,
+        )
+    else:
+        if latest_change is None or slowmode_reset_due(latest_change) != due:
+            return
+    try:
+        await channel.edit(
+            slowmode_delay=0,
+            reason="Reset as set via Justice Toolbox",
+        )
+    except discord.errors.Forbidden:
+        logger.error(
+            f"Missing permissions to reset slowmode in #{channel.name}",
+            guild_id=channel.guild.id,
+        )
+    except discord.errors.HTTPException as e:
+        logger.error(
+            f"Failed to reset slowmode in #{channel.name}: {e}",
+            guild_id=channel.guild.id,
+        )
+
+
+async def resume_slowmode_resets(guild: discord.Guild) -> None:
+    """
+    Resume the slowmode resets set from the Justice Toolbox that a restart interrupted: those
+    that are still the latest change to their channel's slowmode.
+    :param guild:
+    """
+    seen_channel_ids: set[int] = set()
+    try:
+        for action in (
+            discord.AuditLogAction.channel_update,
+            discord.AuditLogAction.thread_update,
+        ):
+            async for entry in guild.audit_logs(limit=None, action=action):
+                if (
+                    entry.target.id in seen_channel_ids
+                    or getattr(entry.after, "slowmode_delay", None) is None
+                ):
+                    continue
+                seen_channel_ids.add(entry.target.id)
+                due: datetime.datetime | None = slowmode_reset_due(entry)
+                channel: discord.abc.GuildChannel | discord.Thread | None = (
+                    guild.get_channel_or_thread(entry.target.id)
                 )
-            except discord.errors.Forbidden:
-                logger.error(
-                    f"Missing permissions to reset slowmode in #{interaction.channel.name}",
-                    guild_id=interaction.guild.id,
-                )
+                if due is not None and channel is not None:
+                    task: asyncio.Task = asyncio.create_task(
+                        reset_slowmode(channel, due)
+                    )
+                    slowmode_resets.add(task)
+                    task.add_done_callback(slowmode_resets.discard)
+    except discord.errors.Forbidden:
+        logger.warning(
+            "Unable to resume slowmode resets — missing audit log permissions",
+            guild_id=guild.id,
+        )
+    except discord.errors.HTTPException as e:
+        logger.error(f"Failed to resume slowmode resets: {e}", guild_id=guild.id)
 
 
 BanRequestType = dict[str, bool | str]  # {"request": bool, "reason": str}
@@ -1837,6 +1970,9 @@ async def on_ready() -> None:
             for member in g.members:
                 if member.id not in dta[g.id]:
                     await _on_member_join_impl(member, dta, g)
+
+    for g in guild_objects:
+        await resume_slowmode_resets(g)
 
     # Collect all message generators with duplicate prevention
     processed_channels = set()
