@@ -1,0 +1,18 @@
+[Unit]
+Description=Deploy the KaMS Club Bot from main
+# Each push starts it through GitHub Actions. At boot the Pi runs it itself, for a push made
+# while it was off: GitHub may not be able to reach the Pi yet, but the Pi can reach GitHub.
+Requires=kams-bot-internet.service
+After=kams-bot-internet.service
+
+[Service]
+Type=oneshot
+User=%i
+RuntimeDirectory=kams-bot-deploy
+ExecStart=/usr/bin/git clone --quiet --depth 1 --branch main https://github.com/Username2481632/KaMS-Club-Bot.git %t/kams-bot-deploy
+ExecStart=/bin/bash %t/kams-bot-deploy/deploy.sh
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
