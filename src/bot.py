@@ -39,7 +39,6 @@ import socket
 import sys
 import time
 import typing
-from types import FrameType
 from typing import AsyncGenerator, Callable
 
 import aiohttp
@@ -378,6 +377,8 @@ data_lock = asyncio.Lock()
 fingerprints: dict[str, str] = {}
 # The slowmode resets resumed at startup, held until they are done
 slowmode_resets: set[asyncio.Task] = set()
+# The task that runs the bot, set once it has logged in
+bot_task: asyncio.Task | None = None
 
 # Global guild configurations - will be initialized during bot startup
 GUILDS: GuildsType = {}
@@ -2678,19 +2679,15 @@ async def shutdown() -> None:
     logger.debug("Waiting to acquire data_lock...", guild_id=None)
     await data_lock.acquire()
     logger.debug("Data lock acquired; closing bot...", guild_id=None)
-    await bot.close()  # Gracefully close the Discord bot connection
-    logger.info(
-        "Shutdown Complete".center(shutil.get_terminal_size().columns, "="),
-        guild_id=None,
-    )
+    # Ending the task that runs the bot closes the Discord connection on its way out. Closing the
+    # bot alone would leave that task waiting out the pause before its next attempt to reconnect,
+    # up to 17 minutes when the internet is down.
+    bot_task.cancel()
 
 
-# noinspection PyUnusedLocal
-def signal_handler(sig: int, frame: FrameType | None) -> None:
+def signal_handler() -> None:
     """
     Signal handler for SIGTERM.
-    :param sig:
-    :param frame:
     """
     logger.info(
         "SIGTERM Received—Shutting Down".center(
@@ -2699,15 +2696,28 @@ def signal_handler(sig: int, frame: FrameType | None) -> None:
         guild_id=None,
     )
     shutdown_event.set()
-    loop = asyncio.get_event_loop()
-    loop.create_task(shutdown())
+    asyncio.get_running_loop().create_task(shutdown())
 
 
-# Register the signal handler for SIGTERM
-signal.signal(signal.SIGTERM, signal_handler)
+@bot.event
+async def setup_hook() -> None:
+    """
+    Runs once, in the task that runs the bot, before it connects to Discord.
+    """
+    global bot_task
+    bot_task = asyncio.current_task()
+    # Registered with the event loop, since a handler set with signal.signal does not wake it: an
+    # idle bot would only begin to shut down at its next heartbeat.
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, signal_handler)
 
 
 # Run the bot
-bot.run(TOKEN, log_handler=console_handler, log_formatter=formatter)
+try:
+    bot.run(TOKEN, log_handler=console_handler, log_formatter=formatter)
+except asyncio.CancelledError:
+    logger.info(
+        "Shutdown Complete".center(shutil.get_terminal_size().columns, "="),
+        guild_id=None,
+    )
 if startup_failed or SETTING_UP and not setup_complete:
     sys.exit(1)
