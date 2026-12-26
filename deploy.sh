@@ -9,6 +9,14 @@ CHECKOUT=$PWD
 BOT_DIR=$HOME/KaMS-Club-Bot
 USER=$(whoami)
 
+# The requirements are the step most likely to fail, so they come first: the bot keeps running
+# until they are there.
+if [ ! -d "$BOT_DIR/venv" ]; then
+  python3.12 -m venv "$BOT_DIR/venv"
+fi
+"$BOT_DIR/venv/bin/pip" install --upgrade pip
+"$BOT_DIR/venv/bin/pip" install -r requirements.txt
+
 sudo systemctl stop kams-bot@$USER.service
 
 rm -rf "$BOT_DIR/src" "$BOT_DIR/ip-updater" "$BOT_DIR/monitor"
@@ -33,14 +41,8 @@ if [ -s "$CHECKOUT/upgrade_script.sh" ]; then
   bash "$CHECKOUT/upgrade_script.sh"
 fi
 
-if [ ! -d "venv" ]; then
-  python3.12 -m venv venv
-fi
-venv/bin/pip install --upgrade pip
-venv/bin/pip install -r "$CHECKOUT/requirements.txt"
-
 sudo systemctl enable kams-bot@$USER.service kams-bot-deploy@$USER.service kams-bot-power-cut@$USER.service
-sudo systemctl enable --now kams-bot-heartbeat@$USER.timer kams-bot-notify@$USER.timer kams-bot-undervoltage@$USER.timer kams-bot-power-record.service
+sudo systemctl enable --now kams-bot-notify@$USER.timer kams-bot-undervoltage@$USER.timer kams-bot-power-record.service
 # A deploy starts the bot even after its restart limit was hit.
 sudo systemctl reset-failed kams-bot@$USER.service
 sudo systemctl restart kams-bot@$USER.service
