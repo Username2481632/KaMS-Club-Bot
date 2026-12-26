@@ -8,6 +8,7 @@ Run from the repository root with:  python -m unittest discover -s tests
 import asyncio
 import json
 import os
+import shutil
 import tempfile
 import threading
 import unittest
@@ -34,52 +35,59 @@ class Saves(unittest.IsolatedAsyncioTestCase):
         return casy.read_store(casy.DATA_FILE)
 
     def test_a_save_cut_short_anywhere_leaves_a_file_the_bot_starts_on(self):
-        for name in ("setxattr", "fsync", "replace"):
+        steps = []  # every fsync and rename of a save, in order
+        fsync, replace = os.fsync, os.replace
+
+        def run(cut: int | None, after: bool):
+            """Save, with the process gone before or after the step numbered `cut`."""
+            steps.clear()
+
+            def step(call, *args):
+                steps.append(call.__name__)
+                if len(steps) - 1 == cut and not after:
+                    raise KeyboardInterrupt
+                call(*args)
+                if len(steps) - 1 == cut:
+                    raise KeyboardInterrupt
+
+            with (
+                mock.patch.object(os, "fsync", lambda *args: step(fsync, *args)),
+                mock.patch.object(os, "replace", lambda *args: step(replace, *args)),
+            ):
+                casy.write_store(casy.DATA_FILE, self.new)
+
+        run(None, False)
+        for cut in range(len(steps)):
             for after in (False, True):
-                with self.subTest(cut=f"{'after' if after else 'before'} {name}"):
+                with self.subTest(cut=cut, after=after):
                     casy.write_store(casy.DATA_FILE, self.saved)
-                    call = getattr(os, name)
+                    with self.assertRaises(KeyboardInterrupt):
+                        run(cut, after)
+                    left = self.read_at_the_next_start()
+                    self.assertIn(left, (self.saved, self.new))
+                    casy.write_store(casy.DATA_FILE, self.new)  # and saves on
+                    self.assertEqual(self.read_at_the_next_start(), self.new)
 
-                    def cut(*args):
-                        if after:
-                            call(*args)
-                        raise KeyboardInterrupt  # the process is gone
+    def test_a_copy_with_its_fingerprints_is_taken(self):
+        # To another machine or card, say.
+        copy = os.path.join(self.tmp.name, "copy.json")
+        for suffix in ("", ".sha256"):
+            shutil.copyfile(casy.DATA_FILE + suffix, copy + suffix)
+        self.assertEqual(casy.read_store(copy), self.saved)
 
-                    with (
-                        mock.patch.object(os, name, cut),
-                        self.assertRaises(KeyboardInterrupt),
-                    ):
-                        casy.write_store(casy.DATA_FILE, self.new)
-                    self.assertEqual(
-                        self.read_at_the_next_start(),
-                        self.new if name == "replace" and after else self.saved,
-                    )
-
-    def test_a_save_replaces_one_file(self):
-        # Two could not be replaced together: a power cut between them leaves one behind.
-        replaced = []
-        replace = os.replace
-
-        def record(source, destination):
-            replaced.append(destination)
-            replace(source, destination)
-
-        with mock.patch.object(os, "replace", record):
-            casy.write_store(casy.DATA_FILE, self.new)
-        self.assertEqual(replaced, [casy.DATA_FILE])
+    def test_an_older_save_is_refused(self):
+        with open(casy.DATA_FILE) as file:
+            older = file.read()
+        casy.write_store(casy.DATA_FILE, self.new)
+        casy.write_store(casy.DATA_FILE, self.new + "\n")
+        with open(casy.DATA_FILE, "w") as file:
+            file.write(older)
+        with self.assertRaises(casy.DataIntegrityError):
+            self.read_at_the_next_start()
 
     def test_a_file_changed_while_the_bot_is_stopped_is_refused(self):
         with open(casy.DATA_FILE, "w") as file:
             file.write(self.new)
-        with self.assertRaises(casy.DataIntegrityError):
-            self.read_at_the_next_start()
-
-    def test_a_file_put_in_its_place_is_refused(self):
-        # A snapshot moved over it, say, which has no fingerprint.
-        other = os.path.join(self.tmp.name, "other.json")
-        with open(other, "w") as file:
-            file.write(self.saved)
-        os.replace(other, casy.DATA_FILE)
         with self.assertRaises(casy.DataIntegrityError):
             self.read_at_the_next_start()
 

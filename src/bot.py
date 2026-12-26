@@ -16,7 +16,7 @@ View Channels is left out on purpose. The bot sees what @everyone sees, so a ser
 Setting the bot up:
 - Put its token in a .env file next to src/: DISCORD_BOT_TOKEN=<token>
 - To be told when it is off Discord, create a check on healthchecks.io that expects a ping every minute and add its address to the same file: HEALTHCHECK_URL=<address>. The bot pings it while it is connected and has caught up on what it missed.
-- Once the bot is in its servers, run `python src/bot.py --init`. It writes config.draft.json, listing every server the bot is in with each setting left null. Set them all (an empty welcome_dm sends no welcome), remove any server the bot should not serve, and run --init again, as often as it takes. When every setting is set, it creates data.json and ban_requests.json, each with its fingerprint kept on the file itself (as an extended attribute, which needs Linux), and turns the draft into config.json.
+- Once the bot is in its servers, run `python src/bot.py --init`. It writes config.draft.json, listing every server the bot is in with each setting left null. Set them all (an empty welcome_dm sends no welcome), remove any server the bot should not serve, and run --init again, as often as it takes. When every setting is set, it creates data.json and ban_requests.json, each with its fingerprint in a .sha256 file beside it, and turns the draft into config.json.
 - The settings, for each server:
   - welcome_dm: the message the bot DMs each member who joins; "" sends none.
   - purge_polls: whether the nightly update deletes everything in #polls that is not a poll, a pinned message or a message starting with "[POLL]".
@@ -27,7 +27,6 @@ Setting the bot up:
 
 import asyncio
 import datetime
-import errno
 import fractions
 import hashlib
 import heapq
@@ -70,9 +69,6 @@ DATA_BACKUP_DIRECTORY: str = "../data_backup"
 # A snapshot of the data is named for the time the day change took it.
 SNAPSHOT_NAME_FORMAT: str = "%Y-%m-%d_%H-%M-%S.json"
 BAN_REQUESTS_FILE: str = "../ban_requests.json"
-FINGERPRINT_ATTRIBUTE: str = (
-    "user.sha256"  # The extended attribute a file's fingerprint is kept in
-)
 JUSTICE_COUNT: int = 5
 JUSTICE_CHANNEL_NAME: str = "justices"
 JUSTICE_CHANNEL_CATEGORY: str = "Information"
@@ -335,8 +331,39 @@ intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
 intents.guilds = True
+
+
+class ReconnectingBot(commands.Bot):
+    """
+    A bot that can be told to connect again at once. discord.py waits longer and longer between
+    its attempts, up to 17 minutes, and takes no notice of Discord being back in reach.
+    """
+
+    connection: asyncio.Timeout | None = None
+
+    async def connect(self, *, reconnect: bool = True) -> None:
+        """
+        Connect to Discord and stay connected, starting over whenever connect_now asks for it.
+        :param reconnect:
+        """
+        while True:
+            try:
+                async with asyncio.timeout(None) as self.connection:
+                    await super().connect(reconnect=reconnect)
+                    return
+            except TimeoutError:
+                if not self.connection.expired():
+                    raise
+
+    def connect_now(self) -> None:
+        """
+        End the wait for the next attempt to connect.
+        """
+        self.connection.reschedule(asyncio.get_running_loop().time())
+
+
 # A message pings only those it names in its allowed_mentions, since some carry what members wrote.
-bot = commands.Bot(
+bot = ReconnectingBot(
     command_prefix="",
     intents=intents,
     allowed_mentions=discord.AllowedMentions.none(),
@@ -399,6 +426,8 @@ ban_requests_lock = asyncio.Lock()
 fingerprints: dict[str, str] = {}
 # The slowmode resets resumed at startup, held until they are done
 slowmode_resets: set[asyncio.Task] = set()
+# Whether Discord could be reached when that was last looked at
+discord_reachable: bool = True
 # The task that runs the bot, set once it has logged in
 bot_task: asyncio.Task | None = None
 
@@ -457,30 +486,15 @@ def refuse_data(problem: str) -> typing.NoReturn:
     raise DataIntegrityError(problem)
 
 
-def read_fingerprint(descriptor: int) -> str | None:
-    """
-    Read the fingerprint kept on a file, the SHA-256 of what the bot last saved in it.
-    :param descriptor: The open file.
-    :return: None if it has none, as a file the bot did not write.
-    """
-    try:
-        return os.getxattr(descriptor, FINGERPRINT_ATTRIBUTE).decode()
-    except OSError as e:
-        if e.errno == errno.ENODATA:
-            return None
-        raise
-
-
 def read_store(path: str) -> str:
     """
-    Read a file the bot keeps, checking that it is as the bot saved it.
+    Read a file the bot keeps, checking that it is as the bot last saved it.
     :param path:
     :return: The file's contents.
     """
     try:
         with open(path, "rb") as file:
             content: bytes = file.read()
-            recorded: str | None = read_fingerprint(file.fileno())
     except FileNotFoundError:
         if path in fingerprints:
             refuse_data(
@@ -489,11 +503,12 @@ def read_store(path: str) -> str:
         raise
     digest: str = hashlib.sha256(content).hexdigest()
     if path not in fingerprints:
-        # Read for the first time since startup, against the fingerprint of the last save.
-        if recorded != digest:
-            raise DataIntegrityError(
-                f"{path} is not what the bot last saved: it was changed while the bot was not running. If the change is wanted, run `python src/bot.py --init` to accept it."
-            )
+        # Read for the first time since startup, against the fingerprints of the last save.
+        with open(f"{path}.sha256") as file:
+            if digest not in file.read().split():
+                raise DataIntegrityError(
+                    f"{path} is not what the bot last saved: it was changed while the bot was not running. If the change is wanted, run `python src/bot.py --init` to accept it."
+                )
         fingerprints[path] = digest
     elif digest != fingerprints[path]:
         refuse_data(f"{path} was changed by something other than the bot while it ran.")
@@ -512,20 +527,16 @@ def sync_directory(directory: str) -> None:
         os.close(descriptor)
 
 
-def write_file(path: str, content: str, fingerprint: str | None = None) -> None:
+def write_file(path: str, content: str) -> None:
     """
     Replace a file durably: the new file reaches the disk before it replaces the old one, and
     the replacement before this returns.
     :param path:
     :param content:
-    :param fingerprint: Kept on the new file, so that both replace the old ones in one step: a
-    power cut leaves the last save or this one, never a file without its own fingerprint.
     """
     with open(f"{path}.tmp", "w", encoding="utf-8") as file:
         file.write(content)
         file.flush()
-        if fingerprint is not None:
-            os.setxattr(file.fileno(), FINGERPRINT_ATTRIBUTE, fingerprint.encode())
         os.fsync(file.fileno())
     os.replace(f"{path}.tmp", path)
     sync_directory(os.path.dirname(path))
@@ -533,12 +544,15 @@ def write_file(path: str, content: str, fingerprint: str | None = None) -> None:
 
 def write_store(path: str, content: str) -> None:
     """
-    Save a file the bot keeps, with its fingerprint.
+    Save a file the bot keeps. Its fingerprint is saved first, beside that of the save it
+    replaces, so whichever of the two a power cut leaves is known to be the bot's own.
     :param path:
     :param content:
     """
     digest: str = hashlib.sha256(content.encode("utf-8")).hexdigest()
-    write_file(path, content, digest)
+    known: list[str] = [fingerprints[path]] if path in fingerprints else []
+    write_file(f"{path}.sha256", "\n".join(known + [digest]))
+    write_file(path, content)
     fingerprints[path] = digest
 
 
@@ -1552,6 +1566,10 @@ def missing_file_remedy(path: str) -> str:
     """
     if path == CONFIG_FILE:
         return "Set the bot up with `python src/bot.py --init`."
+    if path.endswith(".sha256"):
+        return (
+            "Run `python src/bot.py --init` to accept the file it belongs to as it is."
+        )
     return "Put it back (the data's nightly snapshots are in data_backup/, and an empty {} starts a file over), then run `python src/bot.py --init` to accept it."
 
 
@@ -1601,10 +1619,14 @@ async def set_up() -> bool:
             logger.info(f"Created an empty {path}.", guild_id=None)
             continue
         with open(path, "rb") as file:
-            content: bytes = file.read()
-            recorded: str | None = read_fingerprint(file.fileno())
-        if recorded != hashlib.sha256(content).hexdigest():
-            write_store(path, content.decode("utf-8"))
+            digest: str = hashlib.sha256(file.read()).hexdigest()
+        try:
+            with open(f"{path}.sha256") as file:
+                known: list[str] = file.read().split()
+        except FileNotFoundError:
+            known = []
+        if digest not in known:
+            write_file(f"{path}.sha256", digest)
             logger.info(f"Accepted {path} as it is.", guild_id=None)
 
     if setting_up_config:
@@ -1624,9 +1646,7 @@ async def on_ready() -> None:
     global started, startup_failed, setup_complete
     session_messages: list[discord.Message] | None = waiting_messages
     async with catch_up_lock:
-        # A guild in an outage of Discord's has no channels, roles or members until it ends.
-        while any(guild.unavailable for guild in bot.guilds):
-            await bot.wait_for("guild_available")
+        await wait_for_guilds(GUILDS)
         # A session begun since then has yet to load its guilds, and fires this once it has.
         if shutdown_event.is_set() or waiting_messages is not session_messages:
             return
@@ -1763,6 +1783,20 @@ async def _catch_up_impl() -> None:
     await process_messages_in_order(generators)
 
 
+async def wait_for_guilds(guild_ids: typing.Iterable[int]) -> None:
+    """
+    Wait until Discord has none of these guilds down: in an outage of its own, a guild has no
+    channels, roles or members.
+    :param guild_ids:
+    """
+    while any(
+        guild.unavailable
+        for g_id in guild_ids
+        if (guild := bot.get_guild(g_id)) is not None
+    ):
+        await bot.wait_for("guild_available")
+
+
 async def _on_ready_impl(session_messages: list[discord.Message]) -> None:
     """
     Start the bot: check the files it keeps, sync the commands, start the day_change loop and
@@ -1803,6 +1837,7 @@ async def _on_ready_impl(session_messages: list[discord.Message]) -> None:
         await shutdown()
         return
 
+    await wait_for_guilds([int(g_id_str) for g_id_str in config_data])
     guilds: GuildsType = {}
     for g_id_str, g_cfg in config_data.items():
         g_id: int = int(g_id_str)
@@ -2731,25 +2766,44 @@ async def day_change() -> None:
         logger.info("Full day change complete.", guild_id=None)
 
 
-@tasks.loop(minutes=1)
-async def check_in() -> None:
+async def answers(url: str) -> bool:
     """
-    Loop that tells the down alert that the bot is connected to Discord and has caught up. While it
-    has not, or cannot reach the alert, or does not run, nothing is said, and the alert reports the
-    silence.
+    Whether a server answers.
+    :param url:
     :return:
     """
-    # The latency is infinite once the connection is lost.
-    if waiting_messages is not None or not math.isfinite(bot.latency):
-        return
     try:
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=10)
         ) as session:
-            async with session.get(HEALTHCHECK_URL):
-                pass
+            async with session.get(url) as response:
+                return response.ok
     except (aiohttp.ClientError, asyncio.TimeoutError):
-        pass
+        return False
+
+
+@tasks.loop(minutes=1)
+async def watch_connection() -> None:
+    """
+    Loop that checks in with the down alert while the bot is connected to Discord and has caught
+    up. Otherwise it says nothing, and the alert reports the silence. While the bot is not
+    connected, the loop looks for Discord to be back in reach, for the bot to connect at once.
+    :return:
+    """
+    global discord_reachable
+    # The latency is infinite once the connection is lost.
+    if math.isfinite(bot.latency):
+        discord_reachable = True
+        if HEALTHCHECK_URL and waiting_messages is None:
+            await answers(HEALTHCHECK_URL)
+        return
+    was_reachable: bool = discord_reachable
+    discord_reachable = await answers("https://discord.com/api/v10/gateway")
+    # If Discord can be reached all along and still takes no connection, discord.py's growing
+    # waits are the right ones.
+    if discord_reachable and not was_reachable and not math.isfinite(bot.latency):
+        logger.info("Discord is back in reach. Connecting now.", guild_id=None)
+        bot.connect_now()
 
 
 # When a user updates their roles, check if they have the required roles
@@ -2848,8 +2902,8 @@ async def setup_hook() -> None:
     # Registered with the event loop, since a handler set with signal.signal does not wake it: an
     # idle bot would only begin to shut down at its next heartbeat.
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, signal_handler)
-    if HEALTHCHECK_URL and not SETTING_UP:
-        check_in.start()
+    if not SETTING_UP:
+        watch_connection.start()
 
 
 # Run the bot

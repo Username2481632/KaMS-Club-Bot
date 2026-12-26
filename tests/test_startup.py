@@ -308,10 +308,7 @@ class MissedMessages(World):
         await self.world.start()
         missed = self.message(0)
         guild = self.world.guild
-        with (
-            mock.patch.dict(casy.bot._connection._guilds, {guild.id: guild}),
-            mock.patch.object(casy.bot, "loop", asyncio.get_running_loop()),
-        ):
+        with mock.patch.object(casy.bot, "loop", asyncio.get_running_loop()):
             guild.unavailable = True
             self.world.guild.channels.remove(self.first)
             await casy.on_connect()

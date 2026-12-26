@@ -45,6 +45,7 @@ class Sigterm(unittest.TestCase):
         with (
             mock.patch.object(casy.bot, "login", login),
             mock.patch.object(casy.bot, "connect", connect),
+            mock.patch.object(casy.watch_connection, "start", mock.Mock()),
         ):
             timer.start()
             try:
