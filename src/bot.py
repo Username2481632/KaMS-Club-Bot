@@ -1624,6 +1624,9 @@ async def on_ready() -> None:
     global started, startup_failed, setup_complete
     session_messages: list[discord.Message] | None = waiting_messages
     async with catch_up_lock:
+        # A guild in an outage of Discord's has no channels, roles or members until it ends.
+        while any(guild.unavailable for guild in bot.guilds):
+            await bot.wait_for("guild_available")
         # A session begun since then has yet to load its guilds, and fires this once it has.
         if shutdown_event.is_set() or waiting_messages is not session_messages:
             return

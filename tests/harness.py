@@ -221,6 +221,7 @@ class FakeGuild:
         self.threads: list = []
         self.audit_entries: list[FakeAuditEntry] = []
         self.banned: list[FakeBan] = []
+        self.unavailable = False
         self.chunked = True
         self.chunk_calls = 0
         self.unbanned: list = []

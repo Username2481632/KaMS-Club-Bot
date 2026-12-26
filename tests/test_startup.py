@@ -303,6 +303,28 @@ class MissedMessages(World):
         await casy.on_ready()
         self.assertEqual(self.counted, [missed])
 
+    async def test_the_catch_up_waits_for_a_guild_that_is_unavailable(self):
+        # Discord calls a session ready without the guilds an outage of its own has taken down.
+        await self.world.start()
+        missed = self.message(0)
+        guild = self.world.guild
+        with (
+            mock.patch.dict(casy.bot._connection._guilds, {guild.id: guild}),
+            mock.patch.object(casy.bot, "loop", asyncio.get_running_loop()),
+        ):
+            guild.unavailable = True
+            self.world.guild.channels.remove(self.first)
+            await casy.on_connect()
+            ready = asyncio.create_task(casy.on_ready())
+            await asyncio.sleep(0.05)
+            self.assertIsNotNone(casy.waiting_messages)
+            guild.unavailable = False
+            self.world.guild.channels.append(self.first)
+            casy.bot.dispatch("guild_available", guild)
+            await asyncio.wait_for(ready, 5)
+        self.assertEqual(self.counted, [missed])
+        self.assertIsNone(casy.waiting_messages)
+
     async def test_a_stop_during_a_catch_up_hides_nothing_from_the_next(self):
         read = self.message(0, self.second)
         during = []
