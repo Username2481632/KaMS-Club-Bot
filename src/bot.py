@@ -15,7 +15,8 @@ View Channels is left out on purpose. The bot sees what @everyone sees, so a ser
 
 Setting the bot up:
 - Put its token in a .env file next to src/: DISCORD_BOT_TOKEN=<token>
-- Once the bot is in its servers, run `python src/bot.py --init`. It writes config.draft.json, listing every server the bot is in with each setting left null. Set them all (an empty welcome_dm sends no welcome), remove any server the bot should not serve, and run --init again, as often as it takes. When every setting is set, it creates data.json and ban_requests.json, each with a .sha256 fingerprint beside it, and turns the draft into config.json.
+- To be told when it is off Discord, create a check on healthchecks.io that expects a ping every minute and add its address to the same file: HEALTHCHECK_URL=<address>. The bot pings it while it is connected and has caught up on what it missed.
+- Once the bot is in its servers, run `python src/bot.py --init`. It writes config.draft.json, listing every server the bot is in with each setting left null. Set them all (an empty welcome_dm sends no welcome), remove any server the bot should not serve, and run --init again, as often as it takes. When every setting is set, it creates data.json and ban_requests.json, each with its fingerprint kept on the file itself (as an extended attribute, which needs Linux), and turns the draft into config.json.
 - The settings, for each server:
   - welcome_dm: the message the bot DMs each member who joins; "" sends none.
   - purge_polls: whether the nightly update deletes everything in #polls that is not a poll, a pinned message or a message starting with "[POLL]".
@@ -26,6 +27,7 @@ Setting the bot up:
 
 import asyncio
 import datetime
+import errno
 import fractions
 import hashlib
 import heapq
@@ -67,6 +69,9 @@ DATA_BACKUP_DIRECTORY: str = "../data_backup"
 # A snapshot of the data is named for the time the day change took it.
 SNAPSHOT_NAME_FORMAT: str = "%Y-%m-%d_%H-%M-%S.json"
 BAN_REQUESTS_FILE: str = "../ban_requests.json"
+FINGERPRINT_ATTRIBUTE: str = (
+    "user.sha256"  # The extended attribute a file's fingerprint is kept in
+)
 JUSTICE_COUNT: int = 5
 JUSTICE_CHANNEL_NAME: str = "justices"
 JUSTICE_CHANNEL_CATEGORY: str = "Information"
@@ -373,6 +378,9 @@ y_values: numpy.ndarray = linear_interp(x_values)
 shutdown_event = asyncio.Event()
 # Initialize a lock for thread-safe file access
 data_lock = asyncio.Lock()
+# The ban requests have their own, since a day change holds data_lock for longer than Discord
+# waits for the answer to a request
+ban_requests_lock = asyncio.Lock()
 # The SHA-256 of each file the bot keeps, as it last read or wrote it
 fingerprints: dict[str, str] = {}
 # The slowmode resets resumed at startup, held until they are done
@@ -435,15 +443,30 @@ def refuse_data(problem: str) -> typing.NoReturn:
     raise DataIntegrityError(problem)
 
 
+def read_fingerprint(descriptor: int) -> str | None:
+    """
+    Read the fingerprint kept on a file, the SHA-256 of what the bot last saved in it.
+    :param descriptor: The open file.
+    :return: None if it has none, as a file the bot did not write.
+    """
+    try:
+        return os.getxattr(descriptor, FINGERPRINT_ATTRIBUTE).decode()
+    except OSError as e:
+        if e.errno == errno.ENODATA:
+            return None
+        raise
+
+
 def read_store(path: str) -> str:
     """
-    Read a file the bot keeps, checking that it is what the bot last left in it.
+    Read a file the bot keeps, checking that it is as the bot saved it.
     :param path:
     :return: The file's contents.
     """
     try:
         with open(path, "rb") as file:
             content: bytes = file.read()
+            recorded: str | None = read_fingerprint(file.fileno())
     except FileNotFoundError:
         if path in fingerprints:
             refuse_data(
@@ -453,11 +476,10 @@ def read_store(path: str) -> str:
     digest: str = hashlib.sha256(content).hexdigest()
     if path not in fingerprints:
         # Read for the first time since startup, against the fingerprint of the last save.
-        with open(f"{path}.sha256") as file:
-            if file.read() != digest:
-                raise DataIntegrityError(
-                    f"{path} is not what the bot last saved: it was changed while the bot was not running. If the change is wanted, run `python src/bot.py --init` to accept it."
-                )
+        if recorded != digest:
+            raise DataIntegrityError(
+                f"{path} is not what the bot last saved: it was changed while the bot was not running. If the change is wanted, run `python src/bot.py --init` to accept it."
+            )
         fingerprints[path] = digest
     elif digest != fingerprints[path]:
         refuse_data(f"{path} was changed by something other than the bot while it ran.")
@@ -476,31 +498,33 @@ def sync_directory(directory: str) -> None:
         os.close(descriptor)
 
 
-def write_files(contents: dict[str, str]) -> None:
+def write_file(path: str, content: str, fingerprint: str | None = None) -> None:
     """
-    Replace files durably: each new file reaches the disk before it replaces the old one,
-    and the replacements before this returns.
-    :param contents: The new contents of each file, by path.
+    Replace a file durably: the new file reaches the disk before it replaces the old one, and
+    the replacement before this returns.
+    :param path:
+    :param content:
+    :param fingerprint: Kept on the new file, so that both replace the old ones in one step: a
+    power cut leaves the last save or this one, never a file without its own fingerprint.
     """
-    for path, content in contents.items():
-        with open(f"{path}.tmp", "w", encoding="utf-8") as file:
-            file.write(content)
-            file.flush()
-            os.fsync(file.fileno())
-    for path in contents:
-        os.replace(f"{path}.tmp", path)
-    for directory in {os.path.dirname(path) for path in contents}:
-        sync_directory(directory)
+    with open(f"{path}.tmp", "w", encoding="utf-8") as file:
+        file.write(content)
+        file.flush()
+        if fingerprint is not None:
+            os.setxattr(file.fileno(), FINGERPRINT_ATTRIBUTE, fingerprint.encode())
+        os.fsync(file.fileno())
+    os.replace(f"{path}.tmp", path)
+    sync_directory(os.path.dirname(path))
 
 
 def write_store(path: str, content: str) -> None:
     """
-    Save a file the bot keeps, and its fingerprint.
+    Save a file the bot keeps, with its fingerprint.
     :param path:
     :param content:
     """
     digest: str = hashlib.sha256(content.encode("utf-8")).hexdigest()
-    write_files({path: content, f"{path}.sha256": digest})
+    write_file(path, content, digest)
     fingerprints[path] = digest
 
 
@@ -1134,22 +1158,27 @@ class RequestBanModal(discord.ui.Modal):
             return
 
         reason = self.reason.value
-        ban_requests: BanRequestsType = read_ban_requests()
-        if interaction.guild.id not in ban_requests:
-            ban_requests[interaction.guild.id] = {}
-        if target_object.id not in ban_requests[interaction.guild.id]:
-            ban_requests[interaction.guild.id][target_object.id] = {}
-        existing_request: dict[str, bool | str] | None = ban_requests[
-            interaction.guild.id
-        ][target_object.id].get(interaction.user.id)
-        request_changed: bool = (
-            existing_request["request"] != self.ban_bool if existing_request else False
-        )
-        ban_requests[interaction.guild.id][target_object.id][interaction.user.id] = {
-            "request": self.ban_bool,
-            "reason": reason,
-        }
-        await save_ban_requests(ban_requests)
+        async with ban_requests_lock:
+            ban_requests: BanRequestsType = read_ban_requests()
+            if interaction.guild.id not in ban_requests:
+                ban_requests[interaction.guild.id] = {}
+            if target_object.id not in ban_requests[interaction.guild.id]:
+                ban_requests[interaction.guild.id][target_object.id] = {}
+            existing_request: dict[str, bool | str] | None = ban_requests[
+                interaction.guild.id
+            ][target_object.id].get(interaction.user.id)
+            request_changed: bool = (
+                existing_request["request"] != self.ban_bool
+                if existing_request
+                else False
+            )
+            ban_requests[interaction.guild.id][target_object.id][
+                interaction.user.id
+            ] = {
+                "request": self.ban_bool,
+                "reason": reason,
+            }
+            await save_ban_requests(ban_requests)
         target_requests: dict[int, BanRequestType] = ban_requests[interaction.guild.id][
             target_object.id
         ]
@@ -1220,7 +1249,8 @@ class BanUnbanSelect(discord.ui.Select):
         # Save the user's choice in the interaction or context
         choice = self.values[0]
         if choice == "cancel":
-            ban_requests: BanRequestsType = read_ban_requests()
+            async with ban_requests_lock:
+                ban_requests: BanRequestsType = read_ban_requests()
             user_requests: list[tuple[int, str, bool]] = []
             for target_id in ban_requests.get(interaction.guild.id, {}):
                 if interaction.user.id in ban_requests[interaction.guild.id][target_id]:
@@ -1272,18 +1302,19 @@ class BanRequestCancelSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         # Delete the ban request from the file
         target_id = int(self.values[0])
-        ban_requests: BanRequestsType = read_ban_requests()
-        for requester_id in ban_requests[interaction.guild.id][target_id]:
-            if requester_id == interaction.user.id:
-                ban_requests[interaction.guild.id][target_id].pop(requester_id)
-                await save_ban_requests(ban_requests)
-                # noinspection PyUnresolvedReferences
-                # Find the user id in the self.requests list and get the display name
-                await interaction.response.send_message(
-                    f'{SUCCESS_SYMBOL} Ban request for user {target_id} ("{next(request[1] for request in self.requests if request[0] == target_id)}") has been cancelled.',
-                    ephemeral=True,
-                )
-                break
+        async with ban_requests_lock:
+            ban_requests: BanRequestsType = read_ban_requests()
+            for requester_id in ban_requests[interaction.guild.id][target_id]:
+                if requester_id == interaction.user.id:
+                    ban_requests[interaction.guild.id][target_id].pop(requester_id)
+                    await save_ban_requests(ban_requests)
+                    # noinspection PyUnresolvedReferences
+                    # Find the user id in the self.requests list and get the display name
+                    await interaction.response.send_message(
+                        f'{SUCCESS_SYMBOL} Ban request for user {target_id} ("{next(request[1] for request in self.requests if request[0] == target_id)}") has been cancelled.',
+                        ephemeral=True,
+                    )
+                    break
 
 
 class BanUnbanView(discord.ui.View):
@@ -1495,10 +1526,6 @@ def missing_file_remedy(path: str) -> str:
     """
     if path == CONFIG_FILE:
         return "Set the bot up with `python src/bot.py --init`."
-    if path.endswith(".sha256"):
-        return (
-            "Run `python src/bot.py --init` to accept the file it belongs to as it is."
-        )
     return "Put it back (the data's nightly snapshots are in data_backup/, and an empty {} starts a file over), then run `python src/bot.py --init` to accept it."
 
 
@@ -1513,16 +1540,12 @@ async def set_up() -> bool:
     setting_up_config: bool = not os.path.exists(CONFIG_FILE)
     config_path: str = CONFIG_DRAFT_FILE if setting_up_config else CONFIG_FILE
     if setting_up_config and not os.path.exists(CONFIG_DRAFT_FILE):
-        write_files(
-            {
-                CONFIG_DRAFT_FILE: json.dumps(
-                    {
-                        str(guild.id): unset(GuildConfig().to_dict())
-                        for guild in bot.guilds
-                    },
-                    indent=2,
-                )
-            }
+        write_file(
+            CONFIG_DRAFT_FILE,
+            json.dumps(
+                {str(guild.id): unset(GuildConfig().to_dict()) for guild in bot.guilds},
+                indent=2,
+            ),
         )
         logger.info(
             f"Wrote {CONFIG_DRAFT_FILE} for {', '.join(f'{guild.name} ({guild.id})' for guild in bot.guilds)}. Set every setting in it, remove any guild the bot should not serve, and run --init again.",
@@ -1552,14 +1575,10 @@ async def set_up() -> bool:
             logger.info(f"Created an empty {path}.", guild_id=None)
             continue
         with open(path, "rb") as file:
-            digest: str = hashlib.sha256(file.read()).hexdigest()
-        try:
-            with open(f"{path}.sha256") as file:
-                recorded: str | None = file.read()
-        except FileNotFoundError:
-            recorded = None
-        if recorded != digest:
-            write_files({f"{path}.sha256": digest})
+            content: bytes = file.read()
+            recorded: str | None = read_fingerprint(file.fileno())
+        if recorded != hashlib.sha256(content).hexdigest():
+            write_store(path, content.decode("utf-8"))
             logger.info(f"Accepted {path} as it is.", guild_id=None)
 
     if setting_up_config:
@@ -2580,7 +2599,7 @@ async def day_change() -> None:
             + f"/{datetime.datetime.now().strftime(SNAPSHOT_NAME_FORMAT)}"
         )
         # Only data checked to be the bot's own is kept.
-        write_files({backup_file: read_store(DATA_FILE)})
+        write_file(backup_file, read_store(DATA_FILE))
 
     failed_guilds: list[int] = []
     for g_id in GUILDS:
