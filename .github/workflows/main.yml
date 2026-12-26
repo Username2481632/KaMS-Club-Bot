@@ -26,10 +26,9 @@ jobs:
           fingerprint: "SHA256:K5hfc7464ZP3NCVh8bf32ekoZUaGNZczezhzp/sZqNU"
           script: |
             set -e
-            # The bot reads its token from .env, as it does when run from a checkout.
-            (umask 077 && mkdir -p ~/KaMS-Club-Bot && echo "DISCORD_BOT_TOKEN=${{ secrets.DISCORD_BOT_TOKEN }}" > ~/KaMS-Club-Bot/.env)
-            # The address the bot checks in at, for the down alert.
-            (umask 077 && mkdir -p ~/.config/KaMS-Club-Bot && echo "${{ secrets.HEALTHCHECK_URL }}" > ~/.config/KaMS-Club-Bot/healthcheck_url)
+            # The bot reads its token and the address of its down alert from .env, as it does when
+            # run from a checkout.
+            (umask 077 && mkdir -p ~/KaMS-Club-Bot && printf 'DISCORD_BOT_TOKEN=%s\nHEALTHCHECK_URL=%s\n' "${{ secrets.DISCORD_BOT_TOKEN }}" "${{ secrets.HEALTHCHECK_URL }}" > ~/KaMS-Club-Bot/.env)
 
             sudo curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/kams-bot-deploy@.service" -o /etc/systemd/system/kams-bot-deploy@.service
             sudo systemctl daemon-reload

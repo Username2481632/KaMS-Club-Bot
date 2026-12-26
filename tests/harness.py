@@ -27,6 +27,10 @@ def new_id() -> int:
     return next(_ids)
 
 
+async def nothing() -> None:
+    pass
+
+
 _module = None
 
 
@@ -78,8 +82,10 @@ def use_store(
 
 
 def fresh_async_state(casy) -> None:
-    """Give each test its own lock and event: asyncio primitives bind to one event loop."""
+    """Give each test its own locks and event: asyncio primitives bind to one event loop."""
     casy.data_lock = asyncio.Lock()
+    casy.catch_up_lock = asyncio.Lock()
+    casy.ban_requests_lock = asyncio.Lock()
     casy.shutdown_event = asyncio.Event()
 
 
@@ -167,6 +173,7 @@ class FakeChannel:
         self.category_id = None
         self.mention = f"<#{self.id}>"
         self.slowmode_delay = 0
+        self.last_message_id = None
         self.sent: list[tuple[str, dict]] = []
         self.edits: list[dict] = []
         self.messages: list = []
@@ -346,7 +353,7 @@ class BotWorld:
         fresh_async_state(casy)
         casy.started = False
         casy.startup_failed = False
-        casy.is_initialized = False
+        casy.waiting_messages = []
         casy.GUILDS.clear()
         casy.bot.tree.clear_commands(guild=self.guild)
         casy.bot._connection.user = self.bot_user
@@ -389,7 +396,7 @@ class BotWorld:
             patcher.stop()
         self._patches.clear()
         self.casy.bot.tree.clear_commands(guild=self.guild)
-        self.casy.is_initialized = False
+        self.casy.waiting_messages = []
         self.tmp.cleanup()
 
 

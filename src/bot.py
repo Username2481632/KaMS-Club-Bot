@@ -46,6 +46,7 @@ from typing import AsyncGenerator, Callable
 import aiohttp
 import discord
 import numpy
+from discord.backoff import ExponentialBackoff
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 from scipy.interpolate import interp1d
@@ -134,6 +135,12 @@ MAX_SLOWMODE_DELAY: int = 21600  # Discord's longest slowmode, in seconds
 AUDIT_LOG_RETENTION: datetime.timedelta = datetime.timedelta(
     days=45
 )  # How long Discord keeps an audit log entry, where a slowmode's reset is recorded
+# How a request to Discord fails when Discord cannot be reached or cannot answer
+CONNECTION_ERRORS: tuple[type[Exception], ...] = (
+    OSError,
+    aiohttp.ClientError,
+    discord.DiscordServerError,
+)
 # Opens the audit log reason of a slowmode the bot is to reset
 SLOWMODE_RESET_NOTE: str = "Reset due at "
 
@@ -143,7 +150,8 @@ start_time: float = time.time()
 # Started with --init, the bot writes or completes the files it keeps instead of running.
 SETTING_UP: bool = "--init" in sys.argv
 setup_complete: bool = False
-# discord.py fires on_ready at every new gateway session; the bot starts at the first.
+# discord.py fires on_ready at every new gateway session: the bot starts at the first, and
+# catches up at the others.
 started: bool = False
 startup_failed: bool = False
 
@@ -152,6 +160,8 @@ load_dotenv()
 
 # Load the token from an environment variable
 TOKEN = os.getenv("DISCORD_BOT_TOKEN")
+# The address of the down alert, if there is one
+HEALTHCHECK_URL: str | None = os.getenv("HEALTHCHECK_URL")
 
 
 # -----------------------------------------------------------------------------
@@ -364,7 +374,11 @@ class GuildLoggerAdapter(logging.LoggerAdapter):
 
 logger = GuildLoggerAdapter(logger, {})
 
-is_initialized = False
+# The messages that have arrived since the gateway session began, which wait until the bot has
+# caught up on what it missed before it. None once it has: they are then counted as they arrive.
+waiting_messages: list[discord.Message] | None = []
+# Held while the bot starts or catches up
+catch_up_lock = asyncio.Lock()
 # Extract x and y coordinates from the dictionary
 x_coords: numpy.ndarray = numpy.array(list(TIMEOUT_DURATION_OUTLINE.keys()))
 y_coords: numpy.ndarray = numpy.array(list(TIMEOUT_DURATION_OUTLINE.values()))
@@ -797,12 +811,10 @@ async def on_message(message: discord.Message, override: bool = False) -> None:
     :param override:
     :param message:
     """
-    if (
-        not is_initialized
-        and not override
-        or message.guild is None
-        or message.guild.id not in GUILDS
-    ):
+    if message.guild is None or message.guild.id not in GUILDS:
+        return
+    if waiting_messages is not None and not override:
+        waiting_messages.append(message)
         return
     # Excluded channels earn no credibility live either, as the catch-up never reads them.
     if isinstance(message.channel, discord.Thread):
@@ -835,6 +847,9 @@ async def on_message(message: discord.Message, override: bool = False) -> None:
         # The time it was sent: the catch-up reads messages in that order and resumes after the
         # latest, and the live event fires only for new messages, never for an edit.
         message_timestamp: float = message.created_at.timestamp()
+        if message_timestamp <= data[message.guild.id][author_id].latest_message_time:
+            # Counted already: the catch-up reads some of what also arrives live.
+            return
 
         # Check if the difference in time is greater than 300 seconds (5 minutes)
         if (
@@ -1408,14 +1423,14 @@ async def dm_member(
 
 
 async def message_generator(
-    channel, after: datetime.datetime
+    channel, after: datetime.datetime, before: discord.Object
 ) -> AsyncGenerator[discord.Message, None]:
     """
     Async generator that yields messages from a channel in chronological order.
     """
     try:
         async for message in channel.history(
-            after=after, oldest_first=True, limit=None
+            after=after, before=before, oldest_first=True, limit=None
         ):
             if shutdown_event.is_set():
                 logger.info(
@@ -1429,6 +1444,8 @@ async def message_generator(
             f"No permission to read history in channel {channel.name} ({channel.id})",
             guild_id=channel.guild.id,
         )
+    except discord.DiscordServerError:
+        raise
     except discord.HTTPException as e:
         logger.error(
             f"Failed to fetch messages from channel {channel.name} ({channel.id}): {e}",
@@ -1439,6 +1456,7 @@ async def message_generator(
 def collect_generators(
     channel: discord.abc.GuildChannel,
     after_time: datetime.datetime,
+    before: discord.Object,
     processed: set[int],
 ) -> list[AsyncGenerator[discord.Message, None]]:
     """
@@ -1455,20 +1473,22 @@ def collect_generators(
     if isinstance(channel, discord.CategoryChannel):
         # Process category children
         for subchannel in channel.channels:
-            generators.extend(collect_generators(subchannel, after_time, processed))
+            generators.extend(
+                collect_generators(subchannel, after_time, before, processed)
+            )
     elif isinstance(channel, (discord.TextChannel, discord.VoiceChannel)):
         # Process text/voice channel and its threads
-        generators.append(message_generator(channel, after_time))
+        generators.append(message_generator(channel, after_time, before))
         if isinstance(channel, discord.TextChannel):
             for thread in channel.threads:
                 if thread.id not in processed:
-                    generators.append(message_generator(thread, after_time))
+                    generators.append(message_generator(thread, after_time, before))
                     processed.add(thread.id)
     elif isinstance(channel, discord.ForumChannel):
         # Process forum channel threads
         for thread in channel.threads:
             if thread.id not in processed:
-                generators.append(message_generator(thread, after_time))
+                generators.append(message_generator(thread, after_time, before))
                 processed.add(thread.id)
 
     return generators
@@ -1478,7 +1498,9 @@ async def process_messages_in_order(
     generators: list[AsyncGenerator[discord.Message, None]],
 ) -> None:
     """
-    Process messages from multiple generators in chronological order using a priority queue.
+    Process messages from multiple generators in chronological order using a priority queue. When
+    Discord cannot be reached, it stops there, since counting on past what could not be read would
+    hide it from the next catch-up, which goes on from the latest message counted.
     """
     heap = []
     # Initialize heap with first message from each generator
@@ -1488,6 +1510,8 @@ async def process_messages_in_order(
             heapq.heappush(heap, (msg.created_at.timestamp(), id(gen), gen, msg))
         except StopAsyncIteration:
             continue
+        except CONNECTION_ERRORS:
+            raise
         except Exception as e:
             logger.error(f"Error retrieving message: {e}", guild_id=None)
             continue
@@ -1509,6 +1533,8 @@ async def process_messages_in_order(
             )
         except StopAsyncIteration:
             pass
+        except CONNECTION_ERRORS:
+            raise
         except Exception as e:
             logger.error(f"Error retrieving next message: {e}", guild_id=None)
 
@@ -1591,41 +1617,156 @@ async def set_up() -> bool:
 @bot.event
 async def on_ready() -> None:
     """
-    Event that runs when the bot is ready, starting it, or setting it up when started with
-    --init. A startup that fails stops the bot as failed, for systemd to start it again.
+    Event that runs when the bot is ready, at every new gateway session: starting it at the
+    first, or setting it up when started with --init, and catching up at the others. A startup
+    or catch-up that fails stops the bot as failed, for systemd to start it again.
     """
     global started, startup_failed, setup_complete
-    if started:
-        return
-    started = True
-    if SETTING_UP:
-        try:
-            setup_complete = await set_up()
-        finally:
-            await shutdown()
-        return
-    try:
-        await _on_ready_impl()
-    except DataIntegrityError:
-        # refuse_data has stopped the bot already.
-        raise
-    except Exception:
-        if shutdown_event.is_set():
-            # The stop closes the connection under what startup still had in flight.
-            logger.info("Shutdown requested. Startup stopped.", guild_id=None)
+    session_messages: list[discord.Message] | None = waiting_messages
+    async with catch_up_lock:
+        # A session begun since then has yet to load its guilds, and fires this once it has.
+        if shutdown_event.is_set() or waiting_messages is not session_messages:
             return
-        logger.exception("Startup failed.", guild_id=None)
-        startup_failed = True
-        shutdown_event.set()
-        await shutdown()
+        if SETTING_UP:
+            try:
+                setup_complete = await set_up()
+            finally:
+                await shutdown()
+            return
+        try:
+            if started:
+                await catch_up(session_messages)
+            else:
+                started = True
+                await _on_ready_impl(session_messages)
+        except DataIntegrityError:
+            # refuse_data has stopped the bot already.
+            raise
+        except Exception:
+            if shutdown_event.is_set():
+                # The stop closes the connection under what startup still had in flight.
+                logger.info("Shutdown requested. Catching up stopped.", guild_id=None)
+                return
+            logger.exception("Starting or catching up failed.", guild_id=None)
+            startup_failed = True
+            shutdown_event.set()
+            await shutdown()
+            return
+    # In case the bot was down at midnight. It pauses for a while, which the catch-up of the next
+    # session need not wait for.
+    if waiting_messages is None:
+        await day_change()
 
 
-async def _on_ready_impl() -> None:
+@bot.event
+async def on_connect() -> None:
+    """
+    Event that runs when a new gateway session begins, before it is ready. Of the time before it,
+    Discord sends nothing; when a session resumes instead, it sends what the bot missed.
+    """
+    global waiting_messages
+    waiting_messages = []
+
+
+async def catch_up(session_messages: list[discord.Message]) -> None:
+    """
+    Catch up on what happened before a gateway session began, trying until Discord answers or
+    another session begins, whose own catch-up covers this one's.
+    :param session_messages: The messages waiting since the session began.
+    """
+    global waiting_messages
+    logger.info("Catching up on missed messages...", guild_id=None)
+    backoff = ExponentialBackoff()
+    while waiting_messages is session_messages and not shutdown_event.is_set():
+        try:
+            await _catch_up_impl()
+            while not shutdown_event.is_set():
+                if not session_messages:
+                    if waiting_messages is session_messages:
+                        waiting_messages = None
+                    return
+                await on_message(session_messages.pop(0), True)
+        except CONNECTION_ERRORS as e:
+            delay: float = backoff.delay()
+            logger.info(
+                f"Discord did not answer while catching up ({e!r}). Trying again in {delay:.0f} seconds.",
+                guild_id=None,
+            )
+            await asyncio.sleep(delay)
+
+
+async def _catch_up_impl() -> None:
+    """
+    Welcome the members who joined, and count the messages sent after the latest one the data
+    records and until now. The ones sent from here on wait, so messages are counted in the order
+    they were sent, and a catch-up cut short anywhere leaves the next one to go on from the latest
+    counted.
+    """
+    guild_objects: list[discord.Guild] = [
+        guild for g_id in GUILDS if (guild := bot.get_guild(g_id)) is not None
+    ]
+    async with data_lock:
+        dta: FullDataType = await load_data()
+        after_time = datetime.datetime.fromtimestamp(
+            max(
+                [discord.utils.DISCORD_EPOCH / 1000]
+                + [
+                    member_entry.latest_message_time
+                    for g_id in GUILDS
+                    for member_entry in dta[g_id].values()
+                ]
+            )
+        )
+        # Members who joined meanwhile are welcomed now rather than at the day change.
+        for g in guild_objects:
+            for member in g.members:
+                if member.id not in dta[g.id]:
+                    await _on_member_join_impl(member, dta, g)
+
+    # "Now" is the newest message there is, as the Pi's clock can be wrong after a power cut.
+    before = discord.Object(
+        id=1
+        + max(
+            (
+                getattr(channel, "last_message_id", None) or 0
+                for g in guild_objects
+                for channel in [*g.channels, *g.threads]
+            ),
+            default=0,
+        )
+    )
+
+    # Collect all message generators with duplicate prevention
+    processed_channels = set()
+    generators = []
+    for g in guild_objects:
+        for channel in g.channels:
+            generators.extend(
+                collect_generators(channel, after_time, before, processed_channels)
+            )
+
+        # Also check for any threads that might not be in channel.threads
+        # (Discord.py sometimes doesn't load all threads immediately)
+        for thread in g.threads:
+            if (
+                thread.id not in processed_channels
+                and thread.id not in CREDIBILITY_EARNING_EXCLUSION_CHANNELS
+                and thread.parent_id not in CREDIBILITY_EARNING_EXCLUSION_CHANNELS
+            ):
+                generators.append(message_generator(thread, after_time, before))
+                processed_channels.add(thread.id)
+
+    # Process messages in order
+    await process_messages_in_order(generators)
+
+
+async def _on_ready_impl(session_messages: list[discord.Message]) -> None:
     """
     Start the bot: check the files it keeps, sync the commands, start the day_change loop and
     catch up on what happened while it was down.
+    :param session_messages: The messages waiting since the gateway session began.
     """
-    global is_initialized, GUILDS
+    global GUILDS
     # Every file the bot keeps is made once, by --init. One that is missing was removed, and
     # the bot does not start over in its place. Read before any handler acts, so that the bot
     # never runs without them.
@@ -1706,17 +1847,6 @@ async def _on_ready_impl() -> None:
             f"Started serving {gld.name}: recorded its {len(gld.members)} members without welcoming them.",
             guild_id=gld.id,
         )
-
-    after_time = datetime.datetime.fromtimestamp(
-        max(
-            [discord.utils.DISCORD_EPOCH / 1000]
-            + [
-                member_entry.latest_message_time
-                for g_id in guilds
-                for member_entry in dta[g_id].values()
-            ]
-        )
-    )
 
     # Atomically set GUILDS after all validation succeeds
     # Mutate existing GUILDS so a missing name raises instead of silently creating a local.
@@ -2012,47 +2142,12 @@ async def _on_ready_impl() -> None:
         logger.info("Slash commands synced!", guild_id=None)
         day_change.start()
         logger.info(f"Logged in as {bot.user.name} (ID: {bot.user.id})", guild_id=None)
-        logger.info("Catching up on missed messages...", guild_id=None)
-
-        dta = await load_data()
-        # Members who joined while the bot was down are welcomed now rather than at the
-        # day change.
-        for g in guild_objects:
-            for member in g.members:
-                if member.id not in dta[g.id]:
-                    await _on_member_join_impl(member, dta, g)
 
     for g in guild_objects:
         await resume_slowmode_resets(g)
 
-    # Collect all message generators with duplicate prevention
-    processed_channels = set()
-    generators = []
-    for g in guild_objects:
-        for channel in g.channels:
-            generators.extend(
-                collect_generators(channel, after_time, processed_channels)
-            )
-
-        # Also check for any threads that might not be in channel.threads
-        # (Discord.py sometimes doesn't load all threads immediately)
-        for thread in g.threads:
-            if (
-                thread.id not in processed_channels
-                and thread.id not in CREDIBILITY_EARNING_EXCLUSION_CHANNELS
-                and thread.parent_id not in CREDIBILITY_EARNING_EXCLUSION_CHANNELS
-            ):
-                generators.append(message_generator(thread, after_time))
-                processed_channels.add(thread.id)
-
-    # Process messages in order
-    await process_messages_in_order(generators)
-
-    is_initialized = True
+    await catch_up(session_messages)
     logger.info("Initialization complete.", guild_id=None)
-
-    # In case the bot was down at midnight.
-    await day_change()
 
 
 def last_day_change() -> datetime.datetime | None:
@@ -2584,7 +2679,8 @@ async def day_change() -> None:
         logger.info("Shutdown requested. Skipping day change.", guild_id=None)
         return
     async with data_lock:
-        # It runs once a day: at midnight, or at startup after a midnight the bot was down for.
+        # It runs once a day: at midnight, or once the bot is back after a midnight it was down
+        # for.
         latest_day_change: datetime.datetime | None = last_day_change()
         if (
             latest_day_change is not None
@@ -2630,6 +2726,27 @@ async def day_change() -> None:
         )
     else:
         logger.info("Full day change complete.", guild_id=None)
+
+
+@tasks.loop(minutes=1)
+async def check_in() -> None:
+    """
+    Loop that tells the down alert that the bot is connected to Discord and has caught up. While it
+    has not, or cannot reach the alert, or does not run, nothing is said, and the alert reports the
+    silence.
+    :return:
+    """
+    # The latency is infinite once the connection is lost.
+    if waiting_messages is not None or not math.isfinite(bot.latency):
+        return
+    try:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=10)
+        ) as session:
+            async with session.get(HEALTHCHECK_URL):
+                pass
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        pass
 
 
 # When a user updates their roles, check if they have the required roles
@@ -2728,6 +2845,8 @@ async def setup_hook() -> None:
     # Registered with the event loop, since a handler set with signal.signal does not wake it: an
     # idle bot would only begin to shut down at its next heartbeat.
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, signal_handler)
+    if HEALTHCHECK_URL and not SETTING_UP:
+        check_in.start()
 
 
 # Run the bot

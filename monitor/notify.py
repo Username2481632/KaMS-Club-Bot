@@ -263,6 +263,7 @@ def save_state(state: dict) -> None:
     to a power cut would send records again or stop at a file that does not parse.
     :param state:
     """
+    STATE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp_file = STATE_FILE.with_suffix(".tmp")
     with open(temp_file, "w") as file:
         json.dump(state, file)
