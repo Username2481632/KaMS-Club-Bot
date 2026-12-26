@@ -71,5 +71,27 @@ class PublicIp(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.public_ip("8.8.8.8\n"), "8.8.8.8")
 
 
+class AddressChange(unittest.IsolatedAsyncioTestCase):
+    async def test_a_new_address_updates_the_secret_and_nothing_else(self):
+        # A deploy would restart the bot, which the address does not concern.
+        ip_updater = load("ip_updater", REPO / "ip-updater" / "ip_updater.py")
+        update, save = mock.AsyncMock(return_value=True), mock.Mock()
+        with (
+            mock.patch.multiple(
+                ip_updater,
+                get_public_ip=mock.AsyncMock(return_value="8.8.8.8"),
+                load_cached_ip=mock.Mock(return_value="8.8.4.4"),
+                update_github_secret=update,
+                save_cached_ip=save,
+            ),
+            mock.patch.object(
+                ip_updater.aiohttp, "ClientSession", side_effect=AssertionError
+            ),
+        ):
+            await ip_updater.main()
+        update.assert_awaited_once_with("HOST", "8.8.8.8")
+        save.assert_called_once_with("8.8.8.8")
+
+
 if __name__ == "__main__":
     unittest.main()

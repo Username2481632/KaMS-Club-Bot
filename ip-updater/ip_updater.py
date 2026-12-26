@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 IP Updater for Raspberry Pi
-Checks for public IP changes and updates GitHub Actions secrets accordingly.
+Checks for public IP changes and updates the GitHub Actions secret that deploys connect to.
 """
 import os
 import sys
@@ -192,35 +192,6 @@ async def update_github_secret(secret_name: str, secret_value: str) -> bool:
             return False
 
 
-async def trigger_workflow() -> bool:
-    """Trigger the GitHub Actions workflow."""
-    if not GITHUB_TOKEN or not GITHUB_REPO:
-        logger.error("GITHUB_TOKEN and GITHUB_REPO environment variables must be set")
-        return False
-
-    url = f"https://api.github.com/repos/{GITHUB_REPO}/actions/workflows/main.yml/dispatches"
-    headers = {
-        'Authorization': f'Bearer {GITHUB_TOKEN}',
-        'Accept': 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-        'Content-Type': 'application/json'
-    }
-    payload = {'ref': 'main'}
-
-    async with aiohttp.ClientSession() as session:
-        try:
-            async with session.post(url, headers=headers, json=payload) as response:
-                if response.status == 204:
-                    logger.info("Successfully triggered GitHub Actions workflow")
-                    return True
-                else:
-                    logger.error(f"Failed to trigger workflow: {response.status} - {await response.text()}")
-                    return False
-        except Exception as e:
-            logger.error(f"Error triggering workflow: {e}")
-            return False
-
-
 async def main():
     """Main function to check IP and update GitHub if needed."""
     logger.info("Starting IP update check...")
@@ -242,14 +213,9 @@ async def main():
 
     # Update GitHub secret
     if await update_github_secret('HOST', current_ip):
-        # Trigger workflow
-        if await trigger_workflow():
-            # Save new IP to cache
-            save_cached_ip(current_ip)
-            logger.info("Successfully updated IP and triggered deployment")
-        else:
-            logger.error("Failed to trigger workflow")
-            sys.exit(1)
+        # Save new IP to cache
+        save_cached_ip(current_ip)
+        logger.info("Successfully updated IP")
     else:
         logger.error("Failed to update GitHub secret")
         sys.exit(1)

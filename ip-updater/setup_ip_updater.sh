@@ -84,7 +84,6 @@ if [ -z "$GITHUB_TOKEN" ]; then
     echo "  - Resource owner: Select your username or organization"
     echo "  - Repository access: Selected repositories -> Choose this repository"
     echo "  - Repository permissions:"
-    echo "    * Actions: Write"
     echo "    * Metadata: Read" 
     echo "    * Secrets: Write"
     echo ""
